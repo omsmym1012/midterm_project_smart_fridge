@@ -68,6 +68,33 @@ def _nice(value):
     return f"{value:g}"
 
 
+def _recent_buys(name, unit, events):
+    """이 재료(이름·단위)의 전체 기록과 최근 RECENT_BUYS번 구매 기록"""
+    mine = [e for e in events if _same(e["name"]) == _same(name) and e["unit"] == unit]
+    buys = sorted((e for e in mine if e["kind"] == "buy"), key=lambda e: e["date"])[-RECENT_BUYS:]
+    return mine, buys
+
+
+def daily_use(name, unit, events=None, today=None):
+    """하루에 쓰는 양: 최근 구매 기간 동안 쓴 양 ÷ 날 수. 구매 기록이 없거나 쓴 게 없으면 None"""
+    today = today or date.today()
+    events = load() if events is None else events
+    mine, buys = _recent_buys(name, unit, events)
+    if not buys:
+        return None
+    days = max((today - date.fromisoformat(buys[0]["date"])).days, 1)
+    used = sum(e["quantity"] for e in mine if e["kind"] == "use" and e["date"] >= buys[0]["date"])
+    return used / days if used > 0 else None
+
+
+def usual_shelf_days(name, unit, events=None):
+    """보통 유통기한: 산 날부터 기한까지 며칠이었는지의 평균. 기한 있는 구매가 없으면 None"""
+    events = load() if events is None else events
+    _, buys = _recent_buys(name, unit, events)
+    shelf = [(date.fromisoformat(b["expiry"]) - date.fromisoformat(b["date"])).days for b in buys if b.get("expiry")]
+    return round(sum(shelf) / len(shelf)) if shelf else None
+
+
 def advice(name, unit, events=None, today=None):
     """이 재료를 한 번에 얼마나 사면 알맞은지. 추천할 게 없으면 None.
 
@@ -75,8 +102,7 @@ def advice(name, unit, events=None, today=None):
     """
     today = today or date.today()
     events = load() if events is None else events
-    mine = [e for e in events if _same(e["name"]) == _same(name) and e["unit"] == unit]
-    buys = sorted((e for e in mine if e["kind"] == "buy"), key=lambda e: e["date"])[-RECENT_BUYS:]
+    mine, buys = _recent_buys(name, unit, events)
     if len(buys) < MIN_DISCARDS:
         return None
 
@@ -89,17 +115,10 @@ def advice(name, unit, events=None, today=None):
     if wasted_times < MIN_DISCARDS:
         return None
 
-    # 하루에 쓰는 양: 최근 구매 기간 동안 쓴 양 ÷ 날 수
-    start = date.fromisoformat(buys[0]["date"])
-    days = max((today - start).days, 1)
-    used = sum(e["quantity"] for e in mine if e["kind"] == "use" and e["date"] >= buys[0]["date"])
-    per_day = used / days
-
-    # 보통 유통기한: 산 날부터 기한까지 며칠이었는지의 평균 (기한 없는 재료는 추천하지 않음)
-    shelf = [(date.fromisoformat(b["expiry"]) - date.fromisoformat(b["date"])).days for b in buys if b.get("expiry")]
-    if not shelf or per_day <= 0:
+    per_day = daily_use(name, unit, events, today)
+    shelf_days = usual_shelf_days(name, unit, events)  # 기한 없는 재료는 추천하지 않음
+    if not shelf_days or not per_day:
         return None
-    shelf_days = round(sum(shelf) / len(shelf))
 
     quantity = max(1, round(per_day * shelf_days))
     usual = round(sum(b["quantity"] for b in buys) / len(buys))
@@ -131,4 +150,9 @@ if __name__ == "__main__":
     assert result and result["quantity"] == 20, result
     assert advice("계란", "판", sample) is None          # 단위가 다르면 따로
     assert advice("계란", "개", sample[:22]) is None      # 한 번만 버렸으면 추천 안 함
+    # 정리 에이전트가 쓰는 하루 사용량·보통 유통기한
+    assert abs(daily_use("계란", "개", sample, today=day0 + timedelta(days=60)) - 1) < 0.15
+    assert usual_shelf_days("계란", "개", sample) == 20
+    assert daily_use("없는재료", "개", sample) is None
+    assert usual_shelf_days("없는재료", "개", sample) is None
     print("ok:", result["text"])
