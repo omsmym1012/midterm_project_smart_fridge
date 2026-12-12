@@ -14,6 +14,7 @@ from datetime import date
 import streamlit as st
 
 import classifier
+import fridge_agent as agent
 import fridge_store as store
 import shopping_store as shop
 import receipt_panel
@@ -90,7 +91,8 @@ state.setdefault("bulk_rebuy", None)    # 사용·소진·폐기로 없어진 �
 # 새로고침해도 열려 있던 팝업이 다시 뜨도록 주소 끝 ?popup=add|use|put (고른 재료는 &pick=id,id)에 적어 둔다.
 # 새로고침하면 화면 기억이 비므로, 처음 실행할 때 한 번만 주소를 읽는다.
 # 팝업 안에 적던 내용은 브라우저에 임시 저장해 두었다가 다시 채운다. (ui.save_draft / ui._on_draft)
-POPUP_FLAGS = {"add": "add_open", "use": "multi_open", "receipt": "receipt_open", "shopadd": "shop_add_open"}
+POPUP_FLAGS = {"add": "add_open", "use": "multi_open", "receipt": "receipt_open", "shopadd": "shop_add_open",
+               "organize": "organize_open"}
 if "popup_restored" not in state:
     state.popup_restored = True
     if st.query_params.get("pick"):
@@ -105,6 +107,7 @@ def close_dialogs():
     state.multi_open = False
     state.single_id = None
     state.receipt_open = False
+    state.organize_open = False
 
 
 # ---------------------------------------------------------------
@@ -539,6 +542,126 @@ def open_add_dialog():
     state.add_open = True
 
 
+# ---------------------------------------------------------------
+# 장 본 재료 정리 (휴대폰, fridge_agent.py)
+#   [🧺 장 본 재료 정리] → 팝업: 산 재료 말하기(봉투에 넣기) → [정리 시작](에이전트가 계획)
+#   → 재료마다 칸·이유 카드(바꿀 수 있음), 고칠 점 말하기 → [다시 짜기] → [모두 적용]
+#   적용 전에는 계획(state.agent_plan)만 있고 냉장고 데이터는 그대로다.
+# ---------------------------------------------------------------
+def open_organize():
+    close_dialogs()
+    state.organize_open = True
+
+
+def reset_organize():
+    """계획·사용자 말·카드에서 고른 값을 지운다."""
+    for key in ("agent_plan", "agent_notes", "agent_guessed", "agent_ver"):
+        state.pop(key, None)
+    clear_keys("ag_")
+
+
+def close_organize():
+    close_dialogs()
+    reset_organize()
+
+
+def zone_options(item):
+    """이 재료를 넣을 수 있는 칸 (보관 방법에 맞는 칸, 냉장 재료는 냉동도)"""
+    return [z for z in store.ZONES if agent._zone_ok(item, z)]
+
+
+@st.dialog("🧺 장 본 재료 정리", on_dismiss=close_organize)
+def organize_dialog():
+    # 1) 산 재료 말하기 → 봉투에 넣기 (지금의 [+ 추가]처럼 바로 저장된다)
+    with st.form("ag_say", clear_on_submit=True, border=False):
+        said = st.text_input("산 재료 말하기", placeholder="예: 우유 2팩, 두부, 대파 한 단 샀어")
+        if st.form_submit_button("봉투에 넣기", width="stretch") and said.strip():
+            with st.spinner("재료를 알아듣는 중…"):
+                parsed = agent.parse_purchase(said)
+            if parsed:
+                guessed = agent.add_purchases(items, parsed)
+                state.agent_guessed = state.get("agent_guessed", []) + guessed
+                state.pop("agent_plan", None)  # 봉투가 바뀌었으니 계획을 다시 세운다.
+                st.success("봉투에 넣었어요: " + ", ".join(
+                    f"{p['name']} {store.format_quantity(p['quantity'], p['unit'])}" for p in parsed))
+            else:
+                st.warning("재료를 찾지 못했어요. 산 재료 이름으로 말해 주세요.")
+
+    bag = {i["id"]: i for i in agent.bag_items(items)}
+    if not bag:
+        st.caption("새 재료 봉투가 비어 있어요. 산 재료를 말하거나 장보기에서 [구매]를 눌러 주세요.")
+        return
+    st.caption(f"봉투에 {len(bag)}개: " + ", ".join(i["name"] for i in bag.values()))
+
+    # 2) 에이전트가 계획 세우기
+    if state.get("agent_plan") is None:
+        if st.button("정리 시작", type="primary", width="stretch"):
+            with st.spinner("에이전트가 냉장고를 살펴보는 중…"):
+                state.agent_plan = agent.make_plan(items, notes=state.get("agent_notes", ""))
+            state.agent_ver = state.get("agent_ver", 0) + 1
+            st.rerun(scope="fragment")
+        return
+
+    # 3) 확인 카드: 재료마다 칸과 이유. 버릴지 묻는 재료는 [버리기|넣기]
+    plan = [e for e in state.agent_plan if e["item_id"] in bag]
+    # 카드 위젯 키에 계획 번호를 붙인다. 같은 키면 브라우저가 예전 선택을 다시 보내 새 계획의 칸을 덮어쓴다.
+    ver = state.get("agent_ver", 0)
+    guessed = set(state.get("agent_guessed", []))
+    if "agent_msg" in state:
+        st.info(state.pop("agent_msg"))
+    for entry in plan:
+        item = bag[entry["item_id"]]
+        with st.container(border=True):
+            tags = [store.d_day_label(store.earliest_batch(item)["expiry"])]
+            if item["name"] in guessed:
+                tags.append("기한 추정")
+            if entry["by"] == "rule":
+                tags.append("규칙")
+            st.markdown(f"**{item['name']}** {store.format_quantity(store.total_quantity(item), item['unit'])}"
+                        f" · :gray[{' · '.join(tags)}]")
+            st.caption(entry["reason"])
+            put = True
+            if entry["action"] == "ask_discard":
+                # 기본은 고르지 않음: 버리기는 되돌릴 수 없어서 사용자가 직접 [버리기]를 눌렀을 때만 버린다.
+                choice = st.segmented_control("버릴까요", ["버리기", "넣기"],
+                                              key=f"ag_discard_{ver}_{item['id']}", label_visibility="collapsed")
+                put = choice != "버리기"
+            if put:
+                options = zone_options(item)
+                planned = entry.get("zone") or agent.rule_zone(item, classifier.load_cache())
+                st.selectbox("칸", options, index=options.index(planned) if planned in options else 0,
+                             format_func=store.ZONES.get, key=f"ag_zone_{ver}_{item['id']}",
+                             label_visibility="collapsed")
+
+    # 4) 고칠 점 말하기 → 사용자 말을 더해서 계획을 다시 세운다.
+    with st.form("ag_fix", clear_on_submit=True, border=False):
+        fix = st.text_input("고칠 점 말하기", placeholder="예: 돼지고기는 내일 먹을 거라 냉장으로")
+        if st.form_submit_button("다시 짜기", width="stretch") and fix.strip():
+            before = [(e["item_id"], e["action"], e["zone"]) for e in plan]
+            state.agent_notes = (state.get("agent_notes", "") + "\n" + fix.strip()).strip()
+            with st.spinner("에이전트가 계획을 고치는 중…"):
+                state.agent_plan = agent.make_plan(items, notes=state.agent_notes)
+            state.agent_ver = ver + 1
+            clear_keys(f"ag_zone_{ver}_")
+            clear_keys(f"ag_discard_{ver}_")
+            if [(e["item_id"], e["action"], e["zone"]) for e in state.agent_plan] == before:
+                state.agent_msg = "바뀐 게 없어요. 냉장고에 넣는 일만 도와드려요."
+            st.rerun(scope="fragment")
+
+    # 5) 적용: 카드에서 고른 값대로 저장. 넣은 재료는 노란색 → 봉투의 [완료]/[취소]
+    col_ok, col_cancel = st.columns(2)
+    if col_ok.button("모두 적용", type="primary", width="stretch"):
+        choices = {e["item_id"]: {"discard": state.get(f"ag_discard_{ver}_{e['item_id']}") == "버리기",
+                                  "zone": state.get(f"ag_zone_{ver}_{e['item_id']}")} for e in plan}
+        count = agent.apply_plan(items, plan, choices)
+        close_organize()
+        state.flash = (True, f"{count}개를 정리했어요. 노란 재료를 확인하고 [완료]를 눌러 주세요.")
+        st.rerun()
+    if col_cancel.button("취소", width="stretch"):
+        close_organize()
+        st.rerun()
+
+
 # 머리 영역(높이 고정): 요약 + [＋ 재료 추가] + [사용 (고른 개수)]
 # 높이가 늘 같아서 아래 냉장고 그림이 장보기의 닫힌 문과 같은 자리에 온다.
 alive = {i["id"] for i in store.fridge_items_sorted(items)}
@@ -569,6 +692,10 @@ if not DOOR_CLOSED:
                 st.markdown(summary_badges(), unsafe_allow_html=True, width="content")
                 if expired_ids and not picked:
                     st.button(f"기한 지난 것 고르기 ({len(expired_ids)})", type="tertiary", on_click=select_expired)
+            # 장 본 재료 정리: 봉투가 화면 맨 아래에 있어서, 넣을 재료가 있다는 것을 맨 위에서 보여 준다.
+            bag_count = len(agent.bag_items(items))
+            st.button(f"🧺 장 본 재료 정리{f' ({bag_count})' if bag_count else ''}", key="organize_btn",
+                      type="primary" if bag_count else "secondary", width="stretch", on_click=open_organize)
             with st.container(key="row_buttons"):
                 if all_expired:
                     col_add, col_receipt, col_use, col_discard = st.columns([1, 1.1, 0.75, 0.75])
@@ -733,3 +860,5 @@ elif state.add_open:
     add_dialog()
 elif state.get("receipt_open"):
     receipt_panel.receipt_dialog()
+elif state.get("organize_open"):
+    organize_dialog()
