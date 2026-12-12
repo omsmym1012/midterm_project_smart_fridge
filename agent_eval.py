@@ -151,7 +151,13 @@ def report(rule_rows, agent_runs, seconds):
         agent_ok = sum(score([r for r in run if pick(r)])[0] for run in agent_runs) / runs
         lines.append(f"| {g} | {ok}/{total} ({ok / total:.0%}) | {agent_ok:.1f}/{total} ({agent_ok / total:.0%}) |")
     fallback = sum(r[4] == "rule" for run in agent_runs for r in run)
-    lines += ["", f"에이전트 계획 중 AI가 못 정해서 규칙으로 채운 재료: {fallback}/{len(rule_rows) * runs}", "",
+    by_ai = [r for run in agent_runs for r in run if r[4] == "ai"]
+    lines += ["", f"에이전트 계획 중 AI가 못 정해서 규칙으로 채운 재료: {fallback}/{len(rule_rows) * runs}",
+              f"AI가 직접 정한 재료만 보면: %d/%d 맞음" % score(by_ai) if by_ai else "AI가 직접 정한 재료 없음",
+              "", "| 회차 | 맞음 | AI가 정한 재료 |", "|---|---|---|"]
+    lines += [f"| {k + 1} | {score(run)[0]}/{len(run)} | {sum(r[4] == 'ai' for r in run)}/{len(run)} |"
+              for k, run in enumerate(agent_runs)]
+    lines += ["",
               "## 틀린 것", "", "| 방식 | 묶음 | 재료 | 결과 | 정답 | 정한 쪽 |", "|---|---|---|---|---|---|"]
     for label, rows in [("규칙", rule_rows)] + [(f"에이전트 {k + 1}", run) for k, run in enumerate(agent_runs)]:
         lines += [f"| {label} | {r[5]} | {r[0]} | {r[1]} | {r[2]} | {r[4]} |" for r in rows if not r[3]]

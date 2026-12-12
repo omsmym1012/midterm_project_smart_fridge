@@ -37,7 +37,7 @@ PROMPT = """너는 자취생의 냉장고 정리 에이전트다. 목표: '봉�
 1. notes(사용자의 말)가 있으면 가장 먼저 따른다. 냉장고 정리와 상관없는 말은 무시한다.
 2. same_name_zone이 있으면 그 칸에 둔다. (사용자가 같은 재료를 둔 곳)
 3. days_left가 음수면(기한 지남) place 대신 ask_discard.
-4. daily_use × days_left가 quantity보다 작아 기한 안에 다 못 쓸 것 같고 얼릴 수 있는 재료(고기·생선·빵 등)면 zone "freezer".
+4. use_up_in_time이 false(기한 안에 다 못 씀)이고 얼릴 수 있는 재료(고기·생선·빵 등)면 zone "freezer". null이면 기록이 없어 모르는 것이다.
 5. 그 밖에는 rule_zone을 기본으로 하되, 칸 상황(zones)을 보고 더 나은 칸이 있으면 바꾼다.
 6. storage가 "냉장"인 재료는 freezer·outside 말고 냉장 칸, "냉동"은 freezer·freezer_door, "실온"은 outside.
    (예외: 4번처럼 냉장 재료를 얼리는 것은 freezer 허용)
@@ -71,12 +71,15 @@ def observe(items, plan, notes="", events=None, today=None):
             continue
         same = next((i["zone"] for i in placed
                      if store.normalize_name(i["name"]) == store.normalize_name(item["name"])), None)
+        quantity = store.total_quantity(item)
+        days = store.days_left(store.earliest_batch(item)["expiry"], today)
+        per_day = usage_log.daily_use(item["name"], item["unit"], events, today)
         bag.append({
-            "id": item["id"], "name": item["name"], "quantity": store.total_quantity(item), "unit": item["unit"],
-            "days_left": store.days_left(store.earliest_batch(item)["expiry"], today),
-            "category": item.get("category"), "storage": item.get("storage"),
-            "rule_zone": rule_zone(item, cache), "same_name_zone": same,
-            "daily_use": usage_log.daily_use(item["name"], item["unit"], events, today),
+            "id": item["id"], "name": item["name"], "quantity": quantity, "unit": item["unit"],
+            "days_left": days, "category": item.get("category"), "storage": item.get("storage"),
+            "rule_zone": rule_zone(item, cache), "same_name_zone": same, "daily_use": per_day,
+            # 무료 모델이 곱셈 비교(하루 사용량 × 남은 날 < 수량)를 자주 틀려서 코드가 미리 계산해 준다.
+            "use_up_in_time": None if per_day is None or days is None else per_day * max(days, 0) >= quantity,
         })
     return {
         "bag": bag, "zones": zones, "zone_names": store.ZONES, "notes": notes,
@@ -301,6 +304,11 @@ if __name__ == "__main__":
     # same_name: 관찰에 같은 이름 재료의 칸이 보이고, AI가 고른 칸이 계획에 들어간다.
     obs = observe(sample(), [], events=[], today=today)
     assert {b["id"]: b for b in obs["bag"]}["milk2"]["same_name_zone"] == "middle"
+    # use_up_in_time: 돼지고기 300g을 하루 50g씩, 3일 남음 → 150g만 씀 → false. 기록이 없으면 None
+    pork_ev = [{"kind": "buy", "name": "돼지고기", "unit": "g", "quantity": 500, "date": "2026-11-14", "expiry": None},
+               {"kind": "use", "name": "돼지고기", "unit": "g", "quantity": 500, "date": "2026-11-20"}]
+    seen = {b["id"]: b for b in observe(sample(), [], events=pork_ev, today=today)["bag"]}
+    assert seen["pork"]["use_up_in_time"] is False and seen["carrot"]["use_up_in_time"] is None
     plan = by_id(make_plan(sample(), ask=fake(
         {"action": "place", "item_ids": ["milk2"], "zone": "middle", "reason": "우유가 가운데칸에 있어요"}),
         events=[], today=today))
